@@ -80,6 +80,40 @@ offline phones can reach Unolo late; if you suspect a gap, rerun with
 `--from=<an earlier date>` — duplicates are skipped, so it only fills what's
 missing.
 
+## Scheduling on Windows (Task Scheduler)
+
+1. Find the full path to Node by running `where node` in Command Prompt
+   (usually `C:\Program Files\nodejs\node.exe`).
+2. Open **Task Scheduler** and choose **Action → Create Task…** (not "Create
+   Basic Task", which hides some of the options below).
+3. **General** tab:
+   - Name: `Unolo SpineHR sync`
+   - Select **Run whether user is logged on or not**, so the task also runs
+     when nobody is logged in.
+4. **Triggers** tab → **New…** → **Daily**, at a time after the last shift
+   has punched out (e.g. 23:30).
+5. **Actions** tab → **New…** → **Start a program**:
+   - Program/script: the full Node path from step 1
+   - Add arguments: `sync.js`
+   - Start in: the full path of the `spinehr-sync` folder, e.g.
+     `C:\spinehr-sync`. **This is required.** The script reads `.env` from
+     this folder, and without it every run fails with a configuration error.
+6. **Settings** tab: tick **Run task as soon as possible after a scheduled
+   start is missed**, so a run missed while the machine was off still happens.
+7. Click **OK** and enter the password of the Windows account the task runs
+   as.
+
+To test it, right-click the task → **Run**, then check **Last Run Result**:
+`0x0` means success, `0x1` means some rows or API requests failed (details are
+in `sync-failures.log`), and `0x2` means a configuration error. Run
+`node sync.js --check` from the folder to find out which setting is wrong.
+
+On Linux, a cron entry does the same:
+
+```
+30 23 * * * cd /opt/spinehr-sync && /usr/bin/node sync.js
+```
+
 ## Notes and limits
 
 - The Unolo API accepts at most a 31-day range per request; the script
