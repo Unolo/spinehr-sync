@@ -1,10 +1,9 @@
 // Copied from Unolo's server-side SpineHR integration
-// (senselib-misc/integrations/spineHR/mssqlClient.js). Keep in sync with the
-// source: identical connection options, SQL text, and parameter types are what
-// guarantee this script's rows dedup against rows written by the built-in
-// integration. Only divergence: insertAttendanceRowIfAbsent returns the query
-// result so the caller can count duplicate-skipped rows via rowsAffected, and
-// the computed-InOutFlag helpers further down (sync-script only).
+// (senselib-misc/integrations/spineHR/mssqlClient.js). Divergences:
+// insertAttendanceRowIfAbsent returns the query result so the caller can count
+// duplicate-skipped rows via rowsAffected, and the computed-InOutFlag helpers
+// further down. Rows no longer byte-match the built-in integration: this
+// script stores EntryDate/EntryTime as the full local punch time (see sync.js).
 const sql = require('mssql');
 
 const EXPECTED_COLUMNS = {

@@ -120,10 +120,11 @@ On Linux, a cron entry does the same:
   automatically splits longer backfills into multiple requests.
 - API keys have a daily request limit (50/day by default). A normal daily
   sync uses 1 request. Contact Unolo if you need the limit raised.
-- **Do not change `ATTENDANCE_TZ`** unless Unolo support tells you to. It must
-  match the timezone Unolo's servers use so that rows written by this script
-  and by Unolo's built-in SpineHR integration are identical (that is what
-  makes duplicate detection work between the two).
+- `EntryDate` and `EntryTime` both hold the full punch date and time in
+  `ATTENDANCE_TZ` (default IST), stored as is. For example, a punch at
+  9:34:24 AM IST on 30 Nov is stored as `2026-11-30 09:34:24` in both
+  columns. Change `ATTENDANCE_TZ` only if your punches should be recorded in
+  a different timezone.
 
 ## Troubleshooting
 

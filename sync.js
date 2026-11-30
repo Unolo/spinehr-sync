@@ -7,13 +7,12 @@
 // (get_attendances_by_companyID) and inserts them into the SpineHR AttenInfo
 // table on the customer's SQL Server. Inserts use WHERE NOT EXISTS on
 // (empCode, entryDate, entryTime, inOutFlag), so reruns and overlapping date
-// ranges are idempotent, and rows dedup against Unolo's built-in server-side
-// SpineHR integration — provided the row bytes match. That byte-compatibility
-// is the reason for two things in this file:
-//   1. mssqlClient.js is a copy of the server-side integration's client
-//      (same SQL, same parameter types, same connection options).
-//   2. Timestamps are rendered in ATTENDANCE_TZ (not the machine's timezone),
-//      which must equal the timezone Unolo's servers format punches in.
+// ranges are idempotent.
+//
+// EntryDate and EntryTime both hold the full punch date and time as the
+// ATTENDANCE_TZ wall-clock (e.g. 2026-11-30 09:34:24 for a 09:34:24 IST punch),
+// stored exactly as shown with no UTC shift. The customer machine's own
+// timezone never matters.
 //
 // Usage:
 //   node sync.js                       sync today's punches
@@ -105,11 +104,6 @@ function parseArgs(argv) {
 }
 
 // ---- timezone helpers --------------------------------------------------------
-// The stored entryDate/entryTime bytes must match what Unolo's server-side
-// integration writes. That integration formats the punch timestamp in the
-// Unolo server's timezone, and the mssql driver then stores the wall-clock
-// converted through that same timezone. These helpers reproduce both steps
-// using ATTENDANCE_TZ, so the customer machine's own timezone never matters.
 
 // What wall-clock does `timeZone` show at instant `date`?
 function wallClockAt(date, timeZone) {
@@ -131,31 +125,18 @@ function wallClockAt(date, timeZone) {
     };
 }
 
-// At what instant does `timeZone` show wall-clock `parts`? (Inverse of
-// wallClockAt; iterates because the offset at the guess may differ from the
-// offset at the answer — including historical sub-minute offsets like
-// Asia/Kolkata in 1900, which the entryTime sentinel date hits.)
-function wallClockToDate(parts, timeZone) {
-    const target = Date.UTC(parts.y, parts.m - 1, parts.d, parts.hh, parts.mm, parts.ss);
-    let guess = target;
-    for (let i = 0; i < 3; i++) {
-        const shown = wallClockAt(new Date(guess), timeZone);
-        const shownUtc = Date.UTC(shown.y, shown.m - 1, shown.d, shown.hh, shown.mm, shown.ss);
-        const diff = target - shownUtc;
-        if (diff === 0) break;
-        guess += diff;
-    }
-    return new Date(guess);
+// A Date whose UTC fields are the wall-clock `parts`. The mssql driver writes
+// a Date's UTC fields (useUTC defaults to true), so the DB stores exactly these
+// digits, e.g. 2026-11-30 09:34:24.
+function wallClockAsStored(parts) {
+    return new Date(Date.UTC(parts.y, parts.m - 1, parts.d, parts.hh, parts.mm, parts.ss));
 }
 
 const pad = (n) => String(n).padStart(2, '0');
 const dateStr = (p) => `${String(p.y).padStart(4, '0')}-${pad(p.m)}-${pad(p.d)}`;
 
 // ---- row mapping -------------------------------------------------------------
-// Field-for-field replica of the server-side integration's buildAttenInfoRow:
-// entryDate = punch date at midnight, entryTime = punch time on the 1900-01-01
-// sentinel date, both in ATTENDANCE_TZ. Values are passed to the driver as
-// Date instants (same bytes the server-side string path produces).
+// entryDate and entryTime both = the full punch date and time in ATTENDANCE_TZ.
 
 function deriveInOutFlag(eventTypeID) {
     if (eventTypeID === 8) return 'I';
@@ -165,13 +146,15 @@ function deriveInOutFlag(eventTypeID) {
 
 function buildAttenInfoRow(attendance, tz) {
     const wall = wallClockAt(new Date(Number(attendance.timestamp)), tz);
+    const punchAt = wallClockAsStored(wall);
+    const punchStr = `${dateStr(wall)} ${pad(wall.hh)}:${pad(wall.mm)}:${pad(wall.ss)}`;
     return {
         row: {
             empCode:   attendance.internalEmpID || null,
             ticketNo:  null,
-            entryDate: wallClockToDate({ y: wall.y, m: wall.m, d: wall.d, hh: 0, mm: 0, ss: 0 }, tz),
+            entryDate: punchAt,
             inOutFlag: deriveInOutFlag(attendance.eventTypeID),
-            entryTime: wallClockToDate({ y: 1900, m: 1, d: 1, hh: wall.hh, mm: wall.mm, ss: wall.ss }, tz),
+            entryTime: punchAt,
             trfFlag:   0,
             updateUID: null,
             location:  null,
@@ -179,8 +162,8 @@ function buildAttenInfoRow(attendance, tz) {
         },
         display: {
             empCode:   attendance.internalEmpID || '(none)',
-            entryDate: `${dateStr(wall)} 00:00:00`,
-            entryTime: `1900-01-01 ${pad(wall.hh)}:${pad(wall.mm)}:${pad(wall.ss)}`,
+            entryDate: punchStr,
+            entryTime: punchStr,
             inOutFlag: deriveInOutFlag(attendance.eventTypeID),
         },
     };
@@ -517,4 +500,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { wallClockAt, wallClockToDate, buildAttenInfoRow, deriveInOutFlag, chunkDateRange };
+module.exports = { wallClockAt, wallClockAsStored, buildAttenInfoRow, deriveInOutFlag, chunkDateRange };
