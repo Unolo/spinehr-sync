@@ -144,6 +144,14 @@ function deriveInOutFlag(eventTypeID) {
     return 'Z';
 }
 
+// UpdateUID carries the punch direction as 'In' / 'Out' (NULL for any other
+// event). On SpineHR tables where InOutFlag is computed, it is derived from this.
+function deriveUpdateUID(eventTypeID) {
+    if (eventTypeID === 8) return 'In';
+    if (eventTypeID === 9) return 'Out';
+    return null;
+}
+
 function buildAttenInfoRow(attendance, tz) {
     const wall = wallClockAt(new Date(Number(attendance.timestamp)), tz);
     const punchAt = wallClockAsStored(wall);
@@ -156,7 +164,7 @@ function buildAttenInfoRow(attendance, tz) {
             inOutFlag: deriveInOutFlag(attendance.eventTypeID),
             entryTime: punchAt,
             trfFlag:   0,
-            updateUID: null,
+            updateUID: deriveUpdateUID(attendance.eventTypeID),
             location:  null,
             errmsg:    null,
         },
@@ -259,7 +267,8 @@ async function runCheck(config) {
 
         console.log('4. Column check...');
         const cols = await mssqlClient.fetchColumnMetadata(pool, schemaName, config.creds.tableName);
-        const colCheck = mssqlClient.validateColumns(cols);
+        const inOutComputed = await mssqlClient.fetchComputedInOutFlag(pool, schemaName, config.creds.tableName);
+        const colCheck = mssqlClient.validateColumns(cols, inOutComputed ? ['inOutFlag'] : []);
         if (!colCheck.ok) {
             console.log(`   FAILED — ${colCheck.message}`);
             return 2;
@@ -267,17 +276,15 @@ async function runCheck(config) {
         console.log('   OK — all expected AttenInfo columns present.');
 
         console.log('4b. InOutFlag column...');
-        const prep = await prepareInOutFlag(pool, schemaName, config.creds.tableName, ['I', 'O', 'Z']);
+        const prep = await prepareInOutFlag(pool, schemaName, config.creds.tableName);
         if (prep.error) {
             console.log(`   FAILED — ${prep.error}`);
-            for (const t of prep.tried) console.log(`     ${t}`);
             return 2;
         }
         if (!prep.computed) {
-            console.log('   OK — plain column, written directly.');
+            console.log("   OK — plain column, written directly ('I' / 'O'); UpdateUID gets 'In' / 'Out'.");
         } else {
-            console.log(`   OK — computed from UpdateUID (${prep.computed.definition}); will write ${describeInOutFlagMapping(prep)}.`);
-            if (!prep.map.Z) console.log("   NOTE — no UpdateUID value gives 'Z'; punches that are neither in nor out will be reported as failed.");
+            console.log(`   OK — computed from UpdateUID (${prep.computed.definition}); not written directly. ${prep.shown}.`);
         }
 
         console.log('5. INSERT permission...');
@@ -304,32 +311,28 @@ function friendlyConnectionError(err) {
     return `Could not connect to the database: ${err && err.message ? err.message : String(err)}`;
 }
 
-// Works out how to write InOutFlag on this table. Normal tables take it
-// directly. Some SpineHR installs compute InOutFlag from UpdateUID; then we
-// find the UpdateUID value the table's formula maps to each flag we need.
-// Returns { computed: null } for a normal table, { computed, map, tried } for
-// a computed one, or { error, tried } when the flags can't be produced.
-async function prepareInOutFlag(pool, schemaName, tableName, flagsNeeded) {
+// Is InOutFlag a plain column on this table, or computed from UpdateUID?
+// Returns { computed: null } for a plain column, { computed, shown } for a
+// computed one, or { error } when it can't be used. For a computed column the
+// formula is evaluated for 'In' / 'Out' (no writes): SQL Server would accept
+// the INSERT even if the formula can't take those values, and the error would
+// only surface later, breaking every read of InOutFlag (including SpineHR's).
+async function prepareInOutFlag(pool, schemaName, tableName) {
     const computed = await mssqlClient.fetchComputedInOutFlag(pool, schemaName, tableName);
     if (!computed) return { computed: null };
     if (!computed.updateUIDName) {
-        return { error: `InOutFlag is a computed column (${computed.definition}) and the table has no UpdateUID column to drive it.`, tried: [] };
+        return { error: `InOutFlag is a computed column (${computed.definition}) and the table has no UpdateUID column to drive it.` };
     }
-    const flags = [...new Set(flagsNeeded)];
-    const { map, tried } = await mssqlClient.resolveUpdateUIDValues(pool, schemaName, tableName, computed, flags);
-    const unresolvedInOut = ['I', 'O'].filter((f) => flags.includes(f) && !map[f]);
-    if (unresolvedInOut.length) {
-        return {
-            error: `InOutFlag is a computed column with formula ${computed.definition}, and no UpdateUID value makes it ` +
-                `${unresolvedInOut.map((f) => `'${f}'`).join(' / ')}. Send this message to Unolo support.`,
-            tried,
-        };
+    const shown = [];
+    for (const v of ['In', 'Out']) {
+        try {
+            const flag = await mssqlClient.evaluateInOutFlag(pool, schemaName, tableName, computed, v);
+            shown.push(`UpdateUID '${v}' -> InOutFlag ${flag === null ? 'NULL' : `'${flag}'`}`);
+        } catch (err) {
+            return { error: `InOutFlag is a computed column (${computed.definition}) that fails for UpdateUID '${v}': ${String(err.message).replace(/\.\s*$/, '')}. Send this message to Unolo support.` };
+        }
     }
-    return { computed, map, tried };
-}
-
-function describeInOutFlagMapping(prep) {
-    return Object.entries(prep.map).map(([flag, v]) => `${flag} via UpdateUID '${v}'`).join(', ');
+    return { computed, shown: shown.join(', ') };
 }
 
 // ---- main --------------------------------------------------------------------
@@ -442,15 +445,14 @@ async function main() {
                 flushFailureLog();
                 fail(2, `Table "${config.creds.tableName}" not found on database "${config.creds.dbName}".`);
             }
-            const prep = await prepareInOutFlag(pool, schemaName, config.creds.tableName, mapped.map((m) => m.row.inOutFlag));
+            const prep = await prepareInOutFlag(pool, schemaName, config.creds.tableName);
             if (prep.error) {
                 problems.push(`DB FAILED    ${prep.error} — no rows written`);
-                for (const t of prep.tried) problems.push(`               ${t}`);
                 flushFailureLog();
                 fail(2, prep.error);
             }
             if (prep.computed) {
-                console.log(`InOutFlag is computed from UpdateUID on this table; writing ${describeInOutFlagMapping(prep)}.`);
+                console.log(`InOutFlag is computed from UpdateUID on this table; writing UpdateUID only (${prep.shown}).`);
             }
             for (const { row, display } of mapped) {
                 try {
@@ -458,12 +460,7 @@ async function main() {
                     if (!prep.computed) {
                         result = await mssqlClient.insertAttendanceRowIfAbsent(pool, schemaName, config.creds.tableName, row);
                     } else {
-                        const updateUID = prep.map[row.inOutFlag];
-                        if (updateUID === undefined) {
-                            throw new Error(`no UpdateUID value makes the computed InOutFlag '${row.inOutFlag}'`);
-                        }
-                        result = await mssqlClient.insertAttendanceRowIfAbsentComputed(
-                            pool, schemaName, config.creds.tableName, { ...row, updateUID });
+                        result = await mssqlClient.insertAttendanceRowIfAbsentComputed(pool, schemaName, config.creds.tableName, row);
                     }
                     const affected = result && result.rowsAffected && result.rowsAffected[0];
                     if (affected === 0) {
@@ -500,4 +497,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { wallClockAt, wallClockAsStored, buildAttenInfoRow, deriveInOutFlag, chunkDateRange };
+module.exports = { wallClockAt, wallClockAsStored, buildAttenInfoRow, deriveInOutFlag, deriveUpdateUID, chunkDateRange };

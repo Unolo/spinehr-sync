@@ -125,6 +125,9 @@ On Linux, a cron entry does the same:
   9:34:24 AM IST on 30 Nov is stored as `2026-11-30 09:34:24` in both
   columns. Change `ATTENDANCE_TZ` only if your punches should be recorded in
   a different timezone.
+- `UpdateUID` is `In` for a punch-in and `Out` for a punch-out. If your
+  SpineHR table computes `InOutFlag` from `UpdateUID`, the script leaves
+  `InOutFlag` to the table; otherwise it writes `I` / `O` there.
 
 ## Troubleshooting
 
@@ -137,7 +140,6 @@ On Linux, a cron entry does the same:
 | `Table "AttenInfo" not found` | Check `SPINE_DB_NAME` and `SPINE_DB_TABLE` point at the SpineHR database. |
 | `Table is missing required columns` | The configured table is not a SpineHR AttenInfo table. |
 | `no INSERT permission` | Grant INSERT on the table to the SQL login. |
-| `InOutFlag is a computed column ... no UpdateUID value makes it 'I' / 'O'` | This SpineHR install computes InOutFlag from UpdateUID with a formula the script can't satisfy. Send the full message (it lists the formula and every value tried) to Unolo support. Nothing was written. |
-| Rows failed with "no UpdateUID value makes the computed InOutFlag 'Z'" | The table's formula has no value for punches that are neither in nor out; only those punches are skipped. |
+| `InOutFlag is a computed column (...) that fails for UpdateUID 'In'` | This SpineHR install computes InOutFlag from UpdateUID with a formula that can't take 'In' / 'Out'. Nothing was written. Send the full message (it includes the formula) to Unolo support. |
 | Rows skipped with "no Employee ID" | Set the Employee ID (SpineHR EmpCode) on those employees in Unolo. |
 | Rows skipped with "longer than 10 characters" | SpineHR EmpCodes are max 10 characters — correct the Employee ID in Unolo. |
