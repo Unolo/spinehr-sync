@@ -136,5 +136,7 @@ On Linux, a cron entry does the same:
 | `Table "AttenInfo" not found` | Check `SPINE_DB_NAME` and `SPINE_DB_TABLE` point at the SpineHR database. |
 | `Table is missing required columns` | The configured table is not a SpineHR AttenInfo table. |
 | `no INSERT permission` | Grant INSERT on the table to the SQL login. |
+| `InOutFlag is a computed column ... no UpdateUID value makes it 'I' / 'O'` | This SpineHR install computes InOutFlag from UpdateUID with a formula the script can't satisfy. Send the full message (it lists the formula and every value tried) to Unolo support. Nothing was written. |
+| Rows failed with "no UpdateUID value makes the computed InOutFlag 'Z'" | The table's formula has no value for punches that are neither in nor out; only those punches are skipped. |
 | Rows skipped with "no Employee ID" | Set the Employee ID (SpineHR EmpCode) on those employees in Unolo. |
 | Rows skipped with "longer than 10 characters" | SpineHR EmpCodes are max 10 characters — correct the Employee ID in Unolo. |

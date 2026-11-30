@@ -3,7 +3,8 @@
 // source: identical connection options, SQL text, and parameter types are what
 // guarantee this script's rows dedup against rows written by the built-in
 // integration. Only divergence: insertAttendanceRowIfAbsent returns the query
-// result so the caller can count duplicate-skipped rows via rowsAffected.
+// result so the caller can count duplicate-skipped rows via rowsAffected, and
+// the computed-InOutFlag helpers further down (sync-script only).
 const sql = require('mssql');
 
 const EXPECTED_COLUMNS = {
@@ -137,6 +138,126 @@ async function insertAttendanceRowIfAbsent(pool, schemaName, tableName, row) {
         .query(queryText);
 }
 
+// ---- computed InOutFlag ------------------------------------------------------
+// Some SpineHR installs define InOutFlag as a computed column derived from
+// UpdateUID (e.g. CASE WHEN [UpdateUID] = ... THEN 'I' ...). SQL Server rejects
+// any INSERT that names a computed column, so for those tables we leave
+// InOutFlag out of the INSERT and write UpdateUID instead, choosing the value
+// that the table's own formula turns into the flag we want.
+
+const UPDATEUID_CANDIDATES = ['I', 'O', 'Z', 'IN', 'OUT', 'In', 'Out', 'i', 'o', 'z',
+    '0', '1', '2', '3', 'P', 'E', 'X', 'CHECKIN', 'CHECKOUT', 'Check In', 'Check Out'];
+
+// Returns { inOutFlagName, updateUIDName, definition, otherColumns } when
+// InOutFlag is computed, or null when it is a plain column.
+async function fetchComputedInOutFlag(pool, schemaName, tableName) {
+    if (!isSafeIdentifier(schemaName) || !isSafeIdentifier(tableName)) {
+        throw new Error(`Unsafe schema/table identifier: ${schemaName}.${tableName}`);
+    }
+    const result = await pool.request()
+        .input('fullName', sql.NVarChar(260), `[${schemaName}].[${tableName}]`)
+        .query(`SELECT c.name AS columnName, c.is_computed AS isComputed, cc.definition AS definition
+                FROM sys.columns c
+                LEFT JOIN sys.computed_columns cc
+                  ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+                WHERE c.object_id = OBJECT_ID(@fullName)`);
+    const cols = result.recordset || [];
+    const inOut = cols.find((c) => String(c.columnName).toLowerCase() === 'inoutflag');
+    if (!inOut || !inOut.isComputed) return null;
+    const updateUID = cols.find((c) => String(c.columnName).toLowerCase() === 'updateuid');
+    return {
+        inOutFlagName: inOut.columnName,
+        updateUIDName: updateUID ? updateUID.columnName : null,
+        definition: inOut.definition,
+        otherColumns: cols
+            .filter((c) => !c.isComputed && c !== updateUID)
+            .map((c) => c.columnName),
+    };
+}
+
+const bracket = (name) => `[${String(name).replace(/]/g, ']]')}]`;
+
+// Evaluates the table's InOutFlag formula for one UpdateUID value without
+// writing anything: UpdateUID comes from a one-row derived table and every
+// other column is NULL (via an empty OUTER APPLY over the table itself, so the
+// formula's column references bind exactly as they would on a real row).
+async function evaluateInOutFlag(pool, schemaName, tableName, computed, updateUIDValue) {
+    const fullTable = `[${schemaName}].[${tableName}]`;
+    const others = computed.otherColumns.length
+        ? `OUTER APPLY (SELECT TOP 0 ${computed.otherColumns.map(bracket).join(', ')} FROM ${fullTable}) t`
+        : '';
+    const queryText = `
+        SELECT TOP 1 CAST((${computed.definition}) AS nvarchar(100)) AS flag
+        FROM (SELECT CAST(@v AS nvarchar(20)) AS ${bracket(computed.updateUIDName)}) v
+        ${others}`;
+    const result = await pool.request().input('v', sql.NVarChar(20), updateUIDValue).query(queryText);
+    const flag = result.recordset[0] ? result.recordset[0].flag : null;
+    return flag == null ? null : String(flag);
+}
+
+// Finds, for each flag in `flags`, an UpdateUID value that the formula maps to
+// it. Tries the flag itself first. Returns { map: {I: 'I', O: 'O', ...},
+// tried: ['I -> I', ...] } — flags with no matching value are left out of map.
+async function resolveUpdateUIDValues(pool, schemaName, tableName, computed, flags) {
+    const map = {};
+    const tried = [];
+    const results = new Map();
+    for (const flag of flags) {
+        const order = [flag, ...UPDATEUID_CANDIDATES.filter((c) => c !== flag)];
+        for (const candidate of order) {
+            if (!results.has(candidate)) {
+                let out;
+                try {
+                    out = await evaluateInOutFlag(pool, schemaName, tableName, computed, candidate);
+                } catch (err) {
+                    out = { error: err.message };
+                }
+                results.set(candidate, out);
+                tried.push(`UpdateUID '${candidate}' -> ${out && out.error ? `error: ${out.error}` : (out === null ? 'NULL' : `'${out}'`)}`);
+            }
+            const out = results.get(candidate);
+            if (typeof out === 'string' && out.trim() === flag) {
+                map[flag] = candidate;
+                break;
+            }
+        }
+    }
+    return { map, tried };
+}
+
+// Same as insertAttendanceRowIfAbsent, for tables where InOutFlag is computed:
+// InOutFlag is left out of the INSERT and row.updateUID carries the value the
+// formula turns into row.inOutFlag. The duplicate check still compares the
+// (computed) InOutFlag, so it dedups exactly like the normal path.
+async function insertAttendanceRowIfAbsentComputed(pool, schemaName, tableName, row) {
+    if (!isSafeIdentifier(schemaName) || !isSafeIdentifier(tableName)) {
+        throw new Error(`Unsafe schema/table identifier: ${schemaName}.${tableName}`);
+    }
+    const fullTable = `[${schemaName}].[${tableName}]`;
+    const queryText = `
+        INSERT INTO ${fullTable}
+            (empCode, ticketNo, entryDate, entryTime, trfFlag, updateUID, location, errmsg)
+        SELECT @empCode, @ticketNo, @entryDate, @entryTime, @trfFlag, @updateUID, @location, @errmsg
+        WHERE NOT EXISTS (
+            SELECT 1 FROM ${fullTable}
+            WHERE empCode   = @empCode
+              AND entryDate = @entryDate
+              AND entryTime = @entryTime
+              AND inOutFlag = @inOutFlag
+        )`;
+    return await pool.request()
+        .input('empCode',   sql.NVarChar(10),  row.empCode)
+        .input('ticketNo',  sql.Int,           row.ticketNo)
+        .input('entryDate', sql.DateTime,      row.entryDate)
+        .input('inOutFlag', sql.NVarChar(10),  row.inOutFlag)
+        .input('entryTime', sql.DateTime,      row.entryTime)
+        .input('trfFlag',   sql.SmallInt,      row.trfFlag)
+        .input('updateUID', sql.NVarChar(20),  row.updateUID)
+        .input('location',  sql.NVarChar(50),  row.location)
+        .input('errmsg',    sql.NVarChar(255), row.errmsg)
+        .query(queryText);
+}
+
 function closeQuietly(pool) {
     if (!pool) return;
     pool.close().catch(() => { /* ignore */ });
@@ -152,5 +273,9 @@ module.exports = {
     validateColumns,
     checkInsertPermission,
     insertAttendanceRowIfAbsent,
+    fetchComputedInOutFlag,
+    evaluateInOutFlag,
+    resolveUpdateUIDValues,
+    insertAttendanceRowIfAbsentComputed,
     closeQuietly,
 };

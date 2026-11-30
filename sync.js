@@ -283,6 +283,20 @@ async function runCheck(config) {
         }
         console.log('   OK — all expected AttenInfo columns present.');
 
+        console.log('4b. InOutFlag column...');
+        const prep = await prepareInOutFlag(pool, schemaName, config.creds.tableName, ['I', 'O', 'Z']);
+        if (prep.error) {
+            console.log(`   FAILED — ${prep.error}`);
+            for (const t of prep.tried) console.log(`     ${t}`);
+            return 2;
+        }
+        if (!prep.computed) {
+            console.log('   OK — plain column, written directly.');
+        } else {
+            console.log(`   OK — computed from UpdateUID (${prep.computed.definition}); will write ${describeInOutFlagMapping(prep)}.`);
+            if (!prep.map.Z) console.log("   NOTE — no UpdateUID value gives 'Z'; punches that are neither in nor out will be reported as failed.");
+        }
+
         console.log('5. INSERT permission...');
         const canInsert = await mssqlClient.checkInsertPermission(pool, schemaName, config.creds.tableName);
         if (!canInsert) {
@@ -305,6 +319,34 @@ function friendlyConnectionError(err) {
     if (code === 'ETIMEOUT' || code === 'ETIMEDOUT') return 'Connection timed out -- check network/firewall, then retry.';
     if (code === 'EINSTLOOKUP') return 'Could not find the SQL Server instance on this host.';
     return `Could not connect to the database: ${err && err.message ? err.message : String(err)}`;
+}
+
+// Works out how to write InOutFlag on this table. Normal tables take it
+// directly. Some SpineHR installs compute InOutFlag from UpdateUID; then we
+// find the UpdateUID value the table's formula maps to each flag we need.
+// Returns { computed: null } for a normal table, { computed, map, tried } for
+// a computed one, or { error, tried } when the flags can't be produced.
+async function prepareInOutFlag(pool, schemaName, tableName, flagsNeeded) {
+    const computed = await mssqlClient.fetchComputedInOutFlag(pool, schemaName, tableName);
+    if (!computed) return { computed: null };
+    if (!computed.updateUIDName) {
+        return { error: `InOutFlag is a computed column (${computed.definition}) and the table has no UpdateUID column to drive it.`, tried: [] };
+    }
+    const flags = [...new Set(flagsNeeded)];
+    const { map, tried } = await mssqlClient.resolveUpdateUIDValues(pool, schemaName, tableName, computed, flags);
+    const unresolvedInOut = ['I', 'O'].filter((f) => flags.includes(f) && !map[f]);
+    if (unresolvedInOut.length) {
+        return {
+            error: `InOutFlag is a computed column with formula ${computed.definition}, and no UpdateUID value makes it ` +
+                `${unresolvedInOut.map((f) => `'${f}'`).join(' / ')}. Send this message to Unolo support.`,
+            tried,
+        };
+    }
+    return { computed, map, tried };
+}
+
+function describeInOutFlagMapping(prep) {
+    return Object.entries(prep.map).map(([flag, v]) => `${flag} via UpdateUID '${v}'`).join(', ');
 }
 
 // ---- main --------------------------------------------------------------------
@@ -417,9 +459,29 @@ async function main() {
                 flushFailureLog();
                 fail(2, `Table "${config.creds.tableName}" not found on database "${config.creds.dbName}".`);
             }
+            const prep = await prepareInOutFlag(pool, schemaName, config.creds.tableName, mapped.map((m) => m.row.inOutFlag));
+            if (prep.error) {
+                problems.push(`DB FAILED    ${prep.error} — no rows written`);
+                for (const t of prep.tried) problems.push(`               ${t}`);
+                flushFailureLog();
+                fail(2, prep.error);
+            }
+            if (prep.computed) {
+                console.log(`InOutFlag is computed from UpdateUID on this table; writing ${describeInOutFlagMapping(prep)}.`);
+            }
             for (const { row, display } of mapped) {
                 try {
-                    const result = await mssqlClient.insertAttendanceRowIfAbsent(pool, schemaName, config.creds.tableName, row);
+                    let result;
+                    if (!prep.computed) {
+                        result = await mssqlClient.insertAttendanceRowIfAbsent(pool, schemaName, config.creds.tableName, row);
+                    } else {
+                        const updateUID = prep.map[row.inOutFlag];
+                        if (updateUID === undefined) {
+                            throw new Error(`no UpdateUID value makes the computed InOutFlag '${row.inOutFlag}'`);
+                        }
+                        result = await mssqlClient.insertAttendanceRowIfAbsentComputed(
+                            pool, schemaName, config.creds.tableName, { ...row, updateUID });
+                    }
                     const affected = result && result.rowsAffected && result.rowsAffected[0];
                     if (affected === 0) {
                         duplicates++;
